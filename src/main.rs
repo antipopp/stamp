@@ -45,7 +45,7 @@ fn host_on_key(s: &mut Host, ev: &KeyEvent, tx: &mut Tx) -> bool { settings::on_
 fn host_spec() -> AppSpec<Host> {
     AppSpec {
         title: "Stamp Settings",
-        size: (620.0, 560.0),
+        size: (620.0, 720.0),
         min_size: Some((520.0, 420.0)),
         init: || Host { hub: Arc::default(), display_ids: Vec::new(), busy: Arc::default(), settings: settings::Settings::default() },
         view: host_view,

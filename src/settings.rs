@@ -13,14 +13,15 @@ pub struct Row {
     pub name: TextEdit,
     pub command: TextEdit,
     pub terminal: bool,
+    pub enabled: bool,
 }
 
 impl Row {
     fn new(m: &Macro) -> Row {
-        Row { name: TextEdit::new(m.name.clone()), command: TextEdit::new(m.command.clone()), terminal: m.terminal }
+        Row { name: TextEdit::new(m.name.clone()), command: TextEdit::new(m.command.clone()), terminal: m.terminal, enabled: m.enabled }
     }
     fn macro_of(&self) -> Macro {
-        Macro { name: self.name.text.clone(), command: self.command.text.clone(), terminal: self.terminal }
+        Macro { name: self.name.text.clone(), command: self.command.text.clone(), terminal: self.terminal, enabled: self.enabled }
     }
 }
 
@@ -58,7 +59,11 @@ impl Settings {
     pub fn set_error(&mut self, message: impl Into<String>) { self.error = Some(message.into()); }
 
     fn to_config(&self) -> Config {
-        Config { hotkey: self.hotkey.clone(), macros: self.rows.iter().map(Row::macro_of).collect() }
+        Config {
+            hotkey: self.hotkey.clone(),
+            macros: self.rows.iter().map(Row::macro_of).collect(),
+            presets: config::get(&self.shared).presets,
+        }
     }
 
     /// Write the current state through the shared config and to disk.
@@ -83,7 +88,7 @@ impl Settings {
 
     pub fn add_macro(&mut self) { self.insert_row(self.rows.len()); }
     fn insert_row(&mut self, at: usize) {
-        self.rows.insert(at, Row::new(&Macro { name: "New macro".into(), command: "open {file}".into(), terminal: false }));
+        self.rows.insert(at, Row::new(&Macro { name: "New macro".into(), command: "open {file}".into(), terminal: false, enabled: true }));
         self.persist();
     }
 
@@ -98,6 +103,13 @@ impl Settings {
         let j = if up { i.checked_sub(1) } else { (i + 1 < self.rows.len()).then_some(i + 1) };
         if let Some(j) = j {
             self.rows.swap(i, j);
+            self.persist();
+        }
+    }
+
+    pub fn toggle_enabled(&mut self, i: usize) {
+        if let Some(row) = self.rows.get_mut(i) {
+            row.enabled = !row.enabled;
             self.persist();
         }
     }
@@ -258,17 +270,13 @@ fn keycaps(hotkey: &str) -> Vec<String> {
 pub fn spec() -> AppSpec<Settings> {
     AppSpec {
         title: "Stamp Settings",
-        size: (620.0, 560.0),
+        size: (620.0, 720.0),
         min_size: Some((520.0, 420.0)),
         init: || Settings::new(config::shared(config::load())),
         view: |s, cx| view(s, cx, |s: &mut Settings| s),
         scenes: &[
             ("default", |s| {
-                let examples = [
-                    ("Ask OpenCode", "cd ~ && opencode run --title 'Stamp screenshot' -f {file} {prompt}; opencode -c", true),
-                    ("Open in Preview", "open -a Preview {file}", false),
-                ];
-                s.rows = examples.iter().map(|(name, command, terminal)| Row::new(&Macro { name: name.to_string(), command: command.to_string(), terminal: *terminal })).collect();
+                s.rows = Config::default().macros.iter().map(Row::new).collect();
                 s.hotkey = "cmd+shift+2".into();
                 s.recording = false;
                 s.error = None;
@@ -280,7 +288,7 @@ pub fn spec() -> AppSpec<Settings> {
                     ("Open in Terminal", "open -a Terminal {file}", true),
                     ("Upload", "curl -F file=@{file} https://example.com/upload", false),
                 ] {
-                    s.rows.push(Row::new(&Macro { name: name.into(), command: command.into(), terminal }));
+                    s.rows.push(Row::new(&Macro { name: name.into(), command: command.into(), terminal, enabled: true }));
                 }
             }),
         ],
@@ -394,17 +402,21 @@ fn macro_card<S: 'static>(s: &Settings, i: usize, t: tok::Theme, accent: Color, 
         .child(icon_button("macro-down", "↓", "Move down", t, i + 1 < s.rows.len(), move |st: &mut S, _| get(st).move_macro(i, false)))
         .child(icon_button("macro-delete", "✕", "Delete macro", t, true, move |st: &mut S, _| get(st).remove_macro(i)));
 
-    let on = data.terminal;
-    let footer = row().w_full().center_y().gap(8.0)
-        .child(text("Open in Terminal").font(type_::LABEL).color(t.text_secondary))
-        .child(
-            row().key(format!("macro-terminal-{i}")).role("switch").label("Open in Terminal").h(22.0).w(40.0).radius(11.0)
-                .fill(if on { accent } else { t.control_off })
-                .px(2.0).center_y()
-                .on_press_tx(move |st: &mut S, _| get(st).toggle_terminal(i))
-                .child(el().w(if on { 18.0 } else { 0.0 }).h(1.0))
-                .child(el().size(18.0, 18.0).radius(9.0).fill(t.knob)),
-        );
+    let switch = |key: String, label: &'static str, on: bool, toggle: fn(&mut Settings, usize)| {
+        row().center_y().gap(8.0)
+            .child(text(label).font(type_::LABEL).color(t.text_secondary))
+            .child(
+                row().key(key).role("switch").label(label).checked(on).h(22.0).w(40.0).radius(11.0)
+                    .fill(if on { accent } else { t.control_off })
+                    .px(2.0).center_y()
+                    .on_press_tx(move |st: &mut S, _| toggle(get(st), i))
+                    .child(el().w(if on { 18.0 } else { 0.0 }).h(1.0))
+                    .child(el().size(18.0, 18.0).radius(9.0).fill(t.knob)),
+            )
+    };
+    let footer = row().w_full().gap(24.0)
+        .child(switch(format!("macro-enabled-{i}"), "Show in editor", data.enabled, Settings::toggle_enabled))
+        .child(switch(format!("macro-terminal-{i}"), "Open in Terminal", data.terminal, Settings::toggle_terminal));
 
     col().key(format!("macro-{i}")).w_full().gap(8.0).px(14.0).py(12.0).radius(radius::LG).fill(t.card).border(1.0, t.card_border)
         .child(name_row)

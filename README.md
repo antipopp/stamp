@@ -14,8 +14,9 @@ the display's full resolution, exactly as drawn.
 ![The exported image: the selected area with every annotation, at Retina resolution](docs/images/export.png)
 
 Macros are buttons you define: a shell command that gets the screenshot's path
-and, if you want, a prompt you type first. The default one, **Ask OpenCode**,
-opens a Terminal with `opencode run -f <screenshot> "<your question>"`.
+and, if you want, a prompt you type first. **Ask OpenCode** is on by default and
+opens a Terminal with `opencode run -f <screenshot> "<your question>"`;
+**Ask Codex** and **Ask Claude** come ready to switch on in Settings.
 
 ![The Ask OpenCode prompt under the action bar](docs/images/ask.png)
 
@@ -62,8 +63,17 @@ Double-click a text annotation (or click it with the text tool) to edit it. The
 ## Settings
 
 Open **Settings…** from the menu bar icon to record a new shortcut and edit
-macros. Each macro has a name, a command and a choice between running in a new
-Terminal window and running in the background. In the command:
+macros. Each macro has a name, a command, a **Show in editor** switch and a
+choice between running in a new Terminal window and running in the background.
+Three come preset:
+
+| Macro | Command | On by default |
+| --- | --- | --- |
+| Ask OpenCode | `cd ~ && opencode run --title 'Stamp screenshot' -f {file} {prompt}; opencode -c` | yes |
+| Ask Codex | `cd ~ && codex {prompt} -i {file}` | no |
+| Ask Claude | `cd ~ && claude {prompt}' (screenshot: '{file}')'` | no |
+
+In the command:
 
 - `{file}` is the path of the exported PNG;
 - `{prompt}` asks you for a prompt before running.

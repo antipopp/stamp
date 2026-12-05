@@ -417,6 +417,19 @@ mod tests {
     }
 
     #[test]
+    fn agent_presets_pass_prompt_and_file_as_the_shell_expects() {
+        // Swap the agent binary for printf to see the argv the shell builds.
+        let argv = |template: &str, agent: &str| {
+            let cmd = macro_command(template, Path::new("/tmp/a b.png"), "what's this?").replace(&format!("&& {agent} "), "&& printf '[%s]' ");
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(cmd).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let cfg = crate::config::Config::default();
+        assert_eq!(argv(&cfg.macros[1].command, "codex"), "[what's this?][-i][/tmp/a b.png]");
+        assert_eq!(argv(&cfg.macros[2].command, "claude"), "[what's this? (screenshot: /tmp/a b.png)]");
+    }
+
+    #[test]
     fn shell_quote_wraps_and_escapes_single_quotes() {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("two words"), "'two words'");

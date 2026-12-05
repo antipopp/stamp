@@ -222,8 +222,9 @@ fn macro_width(name: &str) -> f32 {
 }
 
 fn bar_width(cfg: &Config) -> f32 {
-    let macros: f32 = cfg.macros.iter().map(|m| macro_width(&m.name)).sum();
-    BAR_PAD * 2.0 + macros + COPY_W + SAVE_W + CLOSE_W + BAR_GAP * (cfg.macros.len() as f32 + 2.0)
+    let macros: f32 = cfg.macros.iter().filter(|m| m.enabled).map(|m| macro_width(&m.name)).sum();
+    let count = cfg.macros.iter().filter(|m| m.enabled).count();
+    BAR_PAD * 2.0 + macros + COPY_W + SAVE_W + CLOSE_W + BAR_GAP * (count as f32 + 2.0)
 }
 
 fn action_bar(cfg: &Config, x: f32, y: f32) -> El {
@@ -231,8 +232,9 @@ fn action_bar(cfg: &Config, x: f32, y: f32) -> El {
         .padding(BAR_PAD).gap(BAR_GAP).center_y()
         .radius(10.0).fill(HUD).border(1.0, BORDER).shadow(8.0, 18.0, panel_shadow())
         .hit().on_press(|_: &mut Shot| {});
-    for (i, m) in cfg.macros.iter().enumerate() {
-        let accent = i == 0;
+    // `i` stays the index into `cfg.macros`, which the prompt popover and run_macro use.
+    for (n, (i, m)) in cfg.macros.iter().enumerate().filter(|(_, m)| m.enabled).enumerate() {
+        let accent = n == 0;
         bar = bar.child(
             action_button(
                 format!("tb/macro/{i}"),
