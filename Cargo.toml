@@ -1,0 +1,24 @@
+[package]
+name = "stamp"
+version = "0.1.0"
+edition = "2024"
+description = "Lightshot-style screenshot + annotation tool for macOS, built with Rune"
+license = "MIT"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db", features = ["tooling"] }
+png = "0.17"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2e4cf2cc26541ddd9a0d7895a20beae3adc338db" }
+
+[profile.dev.package."*"]
+opt-level = 2
