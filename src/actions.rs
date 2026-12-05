@@ -1,11 +1,12 @@
-//! What happens to the annotated selection: copy to clipboard, save to disk, hand it to OpenCode,
-//! plus the overlay's keyboard shortcuts.
+//! What happens to the annotated selection: copy to clipboard, save to disk, run a configured
+//! macro, plus the overlay's keyboard shortcuts.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Pixels, TextEdit, Tx};
 
+use crate::config::Macro;
 use crate::editor::annotate::EXPORT_KEY;
 use crate::model::{close_all, Phase, Shot, Tool};
 
@@ -46,26 +47,34 @@ pub fn save(s: &mut Shot, tx: &mut Tx) {
     });
 }
 
-/// Open the "Ask OpenCode" prompt popover.
-pub fn open_ask(s: &mut Shot) { s.ask = Some(TextEdit::new("")); }
-
-/// Send the screenshot and the typed prompt to OpenCode.
+/// Send the screenshot and the typed prompt to the macro that opened the popover.
 pub fn submit_ask(s: &mut Shot, tx: &mut Tx) {
     let prompt = s.ask.take().map(|e| e.text.clone()).unwrap_or_default();
-    let prompt = if prompt.trim().is_empty() { DEFAULT_PROMPT.to_string() } else { prompt };
+    run_macro(s, tx, s.ask_macro, Some(prompt));
+}
+
+/// Export the selection, then run macro `index` with `{file}` and `{prompt}` substituted. The
+/// image also lands on the clipboard. Terminal macros open a Terminal window; the others run
+/// detached and append to `~/Library/Logs/Stamp/macros.log`.
+pub fn run_macro(s: &mut Shot, tx: &mut Tx, index: usize, prompt: Option<String>) {
+    let Some(macro_) = crate::config::get(&s.config).macros.get(index).cloned() else {
+        toast(s, tx, "Macro not found");
+        return;
+    };
+    let prompt = prompt.unwrap_or_default();
     export(s, tx, move |s, result, tx| match result {
         Ok(png) => {
             // Bonus: the image is also on the clipboard, ready to paste anywhere.
             let _ = copy_png(tx, &png);
-            match cache_png(&png).and_then(|path| launch_opencode(&path, &prompt)) {
+            match cache_png(&png).and_then(|path| run_command(&macro_, &path, &prompt)) {
                 Ok(()) => {
-                    toast(s, tx, "Sent to OpenCode");
+                    toast(s, tx, format!("Ran {}", macro_.name));
                     close_all(&s.hub);
                 }
-                Err(err) => toast(s, tx, format!("OpenCode launch failed: {err}")),
+                Err(err) => toast(s, tx, format!("{} failed: {err}", macro_.name)),
             }
         }
-        Err(err) => toast(s, tx, format!("Ask failed: {err}")),
+        Err(err) => toast(s, tx, format!("{} failed: {err}", macro_.name)),
     });
 }
 
@@ -82,6 +91,10 @@ pub fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
             crate::editor::annotate::commit_text(s);
             return true;
         }
+        if s.selected.is_some() {
+            s.selected = None;
+            return true;
+        }
         if s.phase == Phase::Editing {
             close(s);
             return true;
@@ -91,6 +104,16 @@ pub fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.phase != Phase::Editing {
         return false;
+    }
+
+    if matches!(event.key, Key::Delete | Key::Backspace)
+        && !tx.text_focused()
+        && s.text.is_none()
+        && s.ask.is_none()
+        && s.selected.is_some()
+    {
+        s.delete_selected();
+        return true;
     }
 
     if event.is_command('c') {
@@ -233,34 +256,44 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-fn launch_opencode(path: &Path, prompt: &str) -> Result<(), String> {
-    let cmd = opencode_cmd(path, prompt);
-    run_osascript(&terminal_script(&cmd))
-}
-
-/// The shell command Terminal runs: the `STAMP_OPENCODE_CMD` template when set, else OpenCode's
-/// one-shot `run` followed by a resumable session.
-fn opencode_cmd(path: &Path, prompt: &str) -> String {
-    let template = std::env::var("STAMP_OPENCODE_CMD").ok().filter(|t| !t.is_empty());
-    let dir = std::env::var("STAMP_OPENCODE_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| {
-        std::env::var("HOME").unwrap_or_else(|_| ".".into())
-    });
-    opencode_cmd_with(&dir, path, prompt, template.as_deref())
-}
-
-fn opencode_cmd_with(dir: &str, path: &Path, prompt: &str, template: Option<&str>) -> String {
-    let file = shell_quote(&path.to_string_lossy());
-    let prompt = shell_quote(prompt);
-    match template {
-        Some(template) => template.replace("{file}", &file).replace("{prompt}", &prompt),
-        None => format!(
-            "cd {} && opencode run --title {} -f {} {} ; opencode -c",
-            shell_quote(dir),
-            shell_quote("Stamp screenshot"),
-            file,
-            prompt
-        ),
+/// Run the macro: in a new Terminal window when `terminal`, else detached in the background.
+fn run_command(macro_: &Macro, path: &Path, prompt: &str) -> Result<(), String> {
+    let prompt = if prompt.trim().is_empty() { DEFAULT_PROMPT } else { prompt };
+    let cmd = macro_command(&macro_.command, path, prompt);
+    if macro_.terminal {
+        run_osascript(&terminal_script(&cmd))
+    } else {
+        spawn_background(&cmd)
     }
+}
+
+/// Substitute the shell-quoted PNG path and prompt into the macro's command template.
+fn macro_command(template: &str, path: &Path, prompt: &str) -> String {
+    template
+        .replace("{file}", &shell_quote(&path.to_string_lossy()))
+        .replace("{prompt}", &shell_quote(prompt))
+}
+
+/// Run `cmd` with the shell in the background, appending its output to the macros log.
+fn spawn_background(cmd: &str) -> Result<(), String> {
+    let dir = home_dir().join("Library/Logs/Stamp");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("macros.log"))
+        .map_err(|e| format!("log: {e}"))?;
+    let err = log.try_clone().map_err(|e| format!("log: {e}"))?;
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(home_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("spawn: {e}"))
 }
 
 fn terminal_script(cmd: &str) -> String {
@@ -389,18 +422,50 @@ mod tests {
     }
 
     #[test]
-    fn opencode_cmd_quotes_every_part() {
-        let cmd = opencode_cmd_with("/tmp/My Dir", Path::new("/tmp/a b/c.png"), "what's up?", None);
-        assert_eq!(
-            cmd,
-            "cd '/tmp/My Dir' && opencode run --title 'Stamp screenshot' -f '/tmp/a b/c.png' 'what'\\''s up?' ; opencode -c"
+    fn macro_command_quotes_file_and_prompt() {
+        let cmd = macro_command(
+            "my-tool --image {file} --ask {prompt}",
+            Path::new("/tmp/a b/c.png"),
+            "what's up?",
         );
+        assert_eq!(cmd, "my-tool --image '/tmp/a b/c.png' --ask 'what'\\''s up?'");
     }
 
     #[test]
-    fn opencode_cmd_template_substitutes_quoted_placeholders() {
-        let template = "my-tool --image {file} --ask {prompt}";
-        let cmd = opencode_cmd_with("ignored", Path::new("/tmp/x.png"), "it's", Some(template));
-        assert_eq!(cmd, "my-tool --image '/tmp/x.png' --ask 'it'\\''s'");
+    fn macro_command_leaves_other_text_alone() {
+        assert_eq!(macro_command("open {file}", Path::new("/tmp/x.png"), "ignored"), "open '/tmp/x.png'");
+        assert_eq!(macro_command("echo hi", Path::new("/tmp/x.png"), "ignored"), "echo hi");
+    }
+
+    #[test]
+    fn delete_removes_the_selected_annotation() {
+        let mut s = Shot::new(Default::default(), Default::default(), (100.0, 100.0));
+        s.phase = Phase::Editing;
+        s.items.push(crate::model::Annot::Rect {
+            rect: crate::model::Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: crate::model::PALETTE[0],
+            width: 2.0,
+        });
+        s.selected = Some(0);
+        let mut tx = Tx::default();
+        assert!(on_key(&mut s, &KeyEvent { key: Key::Backspace, mods: Mods::default() }, &mut tx));
+        assert!(s.items.is_empty());
+        assert_eq!(s.selected, None);
+    }
+
+    #[test]
+    fn escape_deselects_before_closing() {
+        let mut s = Shot::new(Default::default(), Default::default(), (100.0, 100.0));
+        s.phase = Phase::Editing;
+        s.items.push(crate::model::Annot::Rect {
+            rect: crate::model::Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: crate::model::PALETTE[0],
+            width: 2.0,
+        });
+        s.selected = Some(0);
+        let mut tx = Tx::default();
+        assert!(on_key(&mut s, &KeyEvent { key: Key::Escape, mods: Mods::default() }, &mut tx));
+        assert_eq!(s.selected, None);
+        assert_eq!(s.phase, Phase::Editing);
     }
 }

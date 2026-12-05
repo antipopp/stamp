@@ -1,20 +1,25 @@
-//! Lightshot-style toolbars around the selection: a vertical tool column (tools, colour, width,
-//! undo/redo) and a horizontal action bar (Ask OpenCode, Copy, Save, Close), plus the prompt
-//! popover for "Ask OpenCode".
+//! Lightshot-style toolbars around the selection: a vertical tool column (tools, colour, width or
+//! text size, undo/redo) and a horizontal action bar (one button per configured macro, Copy, Save,
+//! Close), plus the prompt popover of a macro that asks for one.
 
 use rune::{
     Color, Cursor, Cx, El, Key, LineCap, Shape, TextStyle, canvas, col, el, row, spacer, text,
 };
 
 use crate::actions;
-use crate::model::{PALETTE, Phase, Shot, Tool, WIDTHS};
+use crate::config::{self, Config};
+use crate::model::{Annot, PALETTE, Phase, Shot, TEXT_SIZES, Tool, WIDTHS};
 
 /// The vertical column: 32 pt buttons, 6 pt inset, 2 pt gap.
 const TOOL_W: f32 = 44.0;
 const TOOL_H: f32 = 478.0;
 /// The action bar: 32 pt buttons, 6 pt inset, 5 pt gap.
-const BAR_W: f32 = 365.0;
 const BAR_H: f32 = 44.0;
+const BAR_PAD: f32 = 6.0;
+const BAR_GAP: f32 = 5.0;
+const COPY_W: f32 = 86.0;
+const SAVE_W: f32 = 80.0;
+const CLOSE_W: f32 = 36.0;
 /// The Ask popover.
 const ASK_W: f32 = 420.0;
 const ASK_H: f32 = 150.0;
@@ -39,6 +44,7 @@ pub fn toolbars(s: &Shot, cx: &mut Cx<Shot>) -> El {
     let (sw, sh) = s.size;
 
     let mut root = el().key("tb").absolute(0.0, 0.0).size(sw, sh);
+    let cfg = config::get(&s.config);
 
     // ── Vertical tool column, just right of the selection or inside/left when it doesn't fit.
     let mut tx = sel.right() + GAP;
@@ -49,16 +55,17 @@ pub fn toolbars(s: &Shot, cx: &mut Cx<Shot>) -> El {
     root = root.child(tool_column(s, tx, ty));
 
     // ── Action bar below the selection (above, or inside the bottom, when there is no room).
+    let bw = bar_width(&cfg);
     let mut ay = sel.bottom() + GAP;
     if ay + BAR_H > sh {
         ay = if sel.y - GAP - BAR_H >= 0.0 { sel.y - GAP - BAR_H } else { (sel.bottom() - GAP - BAR_H).max(0.0) };
     }
-    let ax = (sel.right() - BAR_W).clamp(0.0, (sw - BAR_W).max(0.0));
-    root = root.child(action_bar(ax, ay));
+    let ax = (sel.right() - bw).clamp(0.0, (sw - bw).max(0.0));
+    root = root.child(action_bar(&cfg, ax, ay));
 
     // ── Ask popover, anchored under the action bar (kept on screen).
     if s.ask.is_some() {
-        let px = (ax + BAR_W - ASK_W).clamp(0.0, (sw - ASK_W).max(0.0));
+        let px = (ax + bw - ASK_W).clamp(0.0, (sw - ASK_W).max(0.0));
         let mut py = ay + BAR_H + GAP;
         if py + ASK_H > sh {
             py = if ay - GAP - ASK_H >= 0.0 { ay - GAP - ASK_H } else { (sh - ASK_H - GAP).max(0.0) };
@@ -81,7 +88,7 @@ fn tool_column(s: &Shot, x: f32, y: f32) -> El {
     column
         .child(separator("tb/sep-tools"))
         .child(color_grid(s))
-        .child(width_row(s))
+        .child(if text_active(s) { text_size_row(s) } else { width_row(s) })
         .child(separator("tb/sep-history"))
         .child(history_button("tb/undo", "Undo", undo_shape(), !s.items.is_empty(), false))
         .child(history_button("tb/redo", "Redo", redo_shape(), !s.redo.is_empty(), true))
@@ -126,7 +133,10 @@ fn swatch(i: usize, selected: bool) -> El {
         .border(if selected { 2.0 } else { 1.0 }, if selected { accent() } else { Color::WHITE.alpha(0.22) })
         .hover_brightness(1.12).cursor(Cursor::Pointer)
         .role("button").label(tip.clone()).help(tip)
-        .on_press(move |s: &mut Shot| s.color = PALETTE[i])
+        .on_press(move |s: &mut Shot| {
+            s.color = PALETTE[i];
+            apply_selected(s, |a| a.set_color(PALETTE[i]));
+        })
 }
 
 fn width_row(s: &Shot) -> El {
@@ -141,10 +151,55 @@ fn width_row(s: &Shot) -> El {
                 .hover_fill(Color::WHITE.alpha(0.10)).cursor(Cursor::Pointer)
                 .role("button").label(tip.clone()).help(tip)
                 .child(el().size(d, d).radius(d * 0.5).fill(if selected { Color::WHITE } else { Color::WHITE.alpha(0.5) }))
-                .on_press(move |s: &mut Shot| s.width = WIDTHS[i]),
+                .on_press(move |s: &mut Shot| {
+                    s.width = WIDTHS[i];
+                    apply_selected(s, |a| a.set_width(WIDTHS[i]));
+                }),
         );
     }
     r
+}
+
+/// The text tool is active, or a text annotation is selected.
+fn text_active(s: &Shot) -> bool {
+    s.tool == Tool::Text || s.selected.and_then(|i| s.items.get(i)).is_some_and(|a| a.is_text())
+}
+
+/// Pick the font size for the draft (`s.text_size`) and for a selected text annotation.
+fn text_size_row(s: &Shot) -> El {
+    let current = s
+        .selected
+        .and_then(|i| s.items.get(i))
+        .and_then(|a| match a {
+            Annot::Text { size, .. } => Some(*size),
+            _ => None,
+        })
+        .unwrap_or(s.text_size);
+    let mut r = row().key("tb/text-sizes").size(32.0, 22.0).gap(1.0).center();
+    for (i, size) in TEXT_SIZES.iter().enumerate() {
+        let selected = (current - *size).abs() < 0.1;
+        let tip = format!("{} pt text", *size as i32);
+        r = r.child(
+            el().key(format!("tb/text-size/{i}")).size(7.0, 22.0).radius(4.0).center()
+                .fill(if selected { Color::WHITE.alpha(0.16) } else { Color::TRANSPARENT })
+                .hover_fill(Color::WHITE.alpha(0.10)).cursor(Cursor::Pointer)
+                .role("button").label(tip.clone()).help(tip)
+                .child(text("A").font(TextStyle::new([9.0, 11.0, 13.0, 15.0][i], 700.0))
+                    .color(if selected { Color::WHITE } else { Color::WHITE.alpha(0.55) }))
+                .on_press(move |s: &mut Shot| {
+                    s.text_size = TEXT_SIZES[i];
+                    apply_selected(s, |a| a.set_text_size(TEXT_SIZES[i]));
+                }),
+        );
+    }
+    r
+}
+
+/// Apply a change (colour, width, size) to the selected annotation, if any.
+fn apply_selected(s: &mut Shot, edit: impl FnOnce(&mut Annot)) {
+    if let Some(a) = s.selected.and_then(|i| s.items.get_mut(i)) {
+        edit(a);
+    }
 }
 
 fn history_button(key: &'static str, tip: &'static str, shape: Shape, enabled: bool, redo: bool) -> El {
@@ -162,34 +217,70 @@ fn history_button(key: &'static str, tip: &'static str, shape: Shape, enabled: b
 
 // ── Action bar ─────────────────────────────────────────────────────────────────────────────────
 
-fn action_bar(x: f32, y: f32) -> El {
-    row().key("tb/actions").absolute(x, y).size(BAR_W, BAR_H)
-        .padding(6.0).gap(5.0).center_y()
+fn macro_width(name: &str) -> f32 {
+    (name.chars().count() as f32 * 7.0 + 46.0).clamp(84.0, 190.0)
+}
+
+fn bar_width(cfg: &Config) -> f32 {
+    let macros: f32 = cfg.macros.iter().map(|m| macro_width(&m.name)).sum();
+    BAR_PAD * 2.0 + macros + COPY_W + SAVE_W + CLOSE_W + BAR_GAP * (cfg.macros.len() as f32 + 2.0)
+}
+
+fn action_bar(cfg: &Config, x: f32, y: f32) -> El {
+    let mut bar = row().key("tb/actions").absolute(x, y).size(bar_width(cfg), BAR_H)
+        .padding(BAR_PAD).gap(BAR_GAP).center_y()
         .radius(10.0).fill(HUD).border(1.0, BORDER).shadow(8.0, 18.0, panel_shadow())
-        .hit().on_press(|_: &mut Shot| {})
+        .hit().on_press(|_: &mut Shot| {});
+    for (i, m) in cfg.macros.iter().enumerate() {
+        let accent = i == 0;
+        bar = bar.child(
+            action_button(
+                format!("tb/macro/{i}"),
+                m.name.clone(),
+                format!("Run {}", m.name),
+                macro_width(&m.name),
+                if accent { sparkle_shape() } else { terminal_shape() },
+                accent,
+            )
+            .on_press_tx(move |s: &mut Shot, tx| {
+                let asks = config::get(&s.config).macros.get(i).is_some_and(|m| m.asks_prompt());
+                if asks {
+                    s.ask_macro = i;
+                    s.ask = Some(rune::TextEdit::new(""));
+                } else {
+                    actions::run_macro(s, tx, i, None);
+                }
+            }),
+        );
+    }
+    bar
         .child(
-            action_button("tb/ask", "Ask OpenCode", "Ask OpenCode about this screenshot",
-                136.0, sparkle_shape(), true)
-                .on_press(|s: &mut Shot| actions::open_ask(s)),
-        )
-        .child(
-            action_button("tb/copy", "Copy", "Copy (⌘C)", 86.0, copy_shape(), false)
+            action_button("tb/copy", "Copy", "Copy (⌘C)", COPY_W, copy_shape(), false)
                 .on_press_tx(|s: &mut Shot, tx| actions::copy(s, tx)),
         )
         .child(
-            action_button("tb/save", "Save", "Save (⌘S)", 80.0, save_shape(), false)
+            action_button("tb/save", "Save", "Save (⌘S)", SAVE_W, save_shape(), false)
                 .on_press_tx(|s: &mut Shot, tx| actions::save(s, tx)),
         )
         .child(close_button())
 }
 
-fn action_button(key: &'static str, label: &'static str, tip: &'static str, width: f32, shape: Shape, is_accent: bool) -> El {
+fn action_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    tip: impl Into<String>,
+    width: f32,
+    shape: Shape,
+    is_accent: bool,
+) -> El {
+    let label = label.into();
+    let tip = tip.into();
     el().key(key).size(width, 32.0).px(10.0).radius(7.0).center_y().gap(6.0)
         .fill(if is_accent { accent() } else { Color::TRANSPARENT })
         .hover_fill(if is_accent { accent_hover() } else { Color::WHITE.alpha(0.10) })
         .press_fill(if is_accent { accent_press() } else { Color::WHITE.alpha(0.16) })
         .cursor(Cursor::Pointer)
-        .role("button").label(tip).help(tip)
+        .role("button").label(tip.clone()).help(tip)
         .child(canvas(shape).size(16.0, 16.0))
         .child(text(label).font(TextStyle::new(12.5, 600.0)).color(Color::WHITE))
 }
@@ -209,8 +300,10 @@ fn close_button() -> El {
 
 fn ask_popover(s: &Shot, x: f32, y: f32) -> El {
     let edit = s.ask.as_ref().expect("ask popover open");
+    let name = config::get(&s.config).macros.get(s.ask_macro).map(|m| m.name.clone()).unwrap_or_else(|| "Macro".into());
     let field = text_input(edit)
-        .key("tb/ask/input").label("Ask OpenCode prompt")
+        .key("tb/ask/input").label(format!("{name} prompt"))
+        .placeholder("Type a prompt…", Color::WHITE.alpha(0.35))
         .w_full().h_full().color(Color::WHITE).caret_color(Color::WHITE)
         .autofocus()
         .on_edit(|s: &mut Shot| s.ask.as_mut().expect("ask popover open"))
@@ -231,7 +324,7 @@ fn ask_popover(s: &Shot, x: f32, y: f32) -> El {
         .radius(10.0).fill(HUD).border(1.0, BORDER).shadow(10.0, 24.0, panel_shadow())
         .hit().on_press(|_: &mut Shot| {})
         .on_escape(|s: &mut Shot, _tx| s.ask = None)
-        .child(text("Ask OpenCode about this screenshot")
+        .child(text(name)
             .font(TextStyle::new(13.0, 600.0)).color(Color::WHITE))
         .child(
             el().w_full().grow(1.0).min_h(56.0).radius(8.0)
@@ -301,6 +394,13 @@ fn sparkle_shape() -> Shape {
         "M9 1.8 L10.5 6.6 L15.3 8.1 L10.5 9.6 L9 14.4 L7.5 9.6 L2.7 8.1 L7.5 6.6 Z",
         Color::WHITE,
     )
+}
+
+fn terminal_shape() -> Shape {
+    let ink = Color::WHITE.alpha(0.92);
+    Shape::new()
+        .stroke_svg("M3.4 5 L7.4 9 L3.4 13", 1.7, LineCap::Round, ink)
+        .stroke_svg("M9.6 13 H14.6", 1.7, LineCap::Round, ink)
 }
 
 fn copy_shape() -> Shape {

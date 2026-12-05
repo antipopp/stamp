@@ -4,7 +4,8 @@
 //! `STAMP_HOTKEY`) freezes every display into a full-screen overlay; drag a rectangle, annotate
 //! it, then copy it, save it, or ask OpenCode about it.
 //!
-//! `cargo run -- --preview` opens the editor in a window over a synthetic screenshot, and
+//! `cargo run -- --preview` opens the editor in a window over a synthetic screenshot,
+//! `cargo run -- --settings` opens the Settings window, and
 //! `cargo run -- --scene editing --snap target/editing.png` renders it headlessly.
 
 mod actions;
@@ -12,18 +13,19 @@ mod capture;
 mod config;
 mod editor;
 mod model;
+mod settings;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rune::{
-    App, AppSpec, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySpec, Pixels, RunOptions, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowSpec, el,
+    App, AppSpec, Cx, DisplayTarget, El, KeyEvent, KeyPolicy, NativeDisplayId, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySpec, Pixels, RunOptions, Shortcut, ShortcutError, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, WindowSpec,
 };
 
 use model::{Annot, Hub, Phase, Rect, SharedHub, Shot, Tool};
-
-const DEFAULT_HOTKEY: &str = "cmd+shift+2";
 
 /// State of the invisible host app that owns the tray and the shortcut.
 struct Host {
@@ -31,23 +33,28 @@ struct Host {
     /// CGDirectDisplayID of each overlay, in overlay order.
     display_ids: Vec<u32>,
     busy: Arc<AtomicBool>,
+    settings: settings::Settings,
 }
 
-fn host_view(_: &Host, _: &mut Cx<Host>) -> El { el() }
+fn host_view(s: &Host, cx: &mut Cx<Host>) -> El {
+    settings::view(&s.settings, cx, |s: &mut Host| &mut s.settings)
+}
+
+fn host_on_key(s: &mut Host, ev: &KeyEvent, tx: &mut Tx) -> bool { settings::on_key(&mut s.settings, ev, tx) }
 
 fn host_spec() -> AppSpec<Host> {
     AppSpec {
-        title: "Stamp",
-        size: (1.0, 1.0),
-        min_size: None,
-        init: || Host { hub: Arc::default(), display_ids: Vec::new(), busy: Arc::default() },
+        title: "Stamp Settings",
+        size: (620.0, 560.0),
+        min_size: Some((520.0, 420.0)),
+        init: || Host { hub: Arc::default(), display_ids: Vec::new(), busy: Arc::default(), settings: settings::Settings::default() },
         view: host_view,
         scenes: &[],
         fonts: &[],
         families: ("sans-serif", "monospace"),
         setup: None,
         poll: None,
-        on_key: None,
+        on_key: Some(host_on_key),
     }
 }
 
@@ -102,7 +109,8 @@ fn overlay_options(target: DisplayTarget) -> OverlayOptions {
         placement: Some(OverlayPlacement::FullScreen),
         level: OverlayLevel::AboveStatus,
         input: OverlayInput::All,
-        exclude_from_capture: true,
+        // `STAMP_CAPTURABLE=1` leaves the overlay visible to other screen recorders (for debugging).
+        exclude_from_capture: std::env::var_os("STAMP_CAPTURABLE").is_none(),
         keys: KeyPolicy::OnDemand,
         prewarm: true,
         ..Default::default()
@@ -223,14 +231,26 @@ const HEADLESS_FLAGS: &[&str] = &["--snap", "--tree", "--script", "--list-scenes
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--settings") {
+        rune::run(settings::spec());
+        return;
+    }
     if args.iter().any(|a| a == "--preview" || HEADLESS_FLAGS.contains(&a.as_str())) {
         rune::run(preview_spec());
         return;
     }
     rune::run_windows_with(RunOptions { accessory: true }, |displays| {
         let hub: SharedHub = Arc::new(Mutex::new(Hub::default()));
-        let hotkey = std::env::var("STAMP_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.into());
-        let mut app = App::new(host_spec()).windowless().keep_running().global_shortcut(&hotkey, on_hotkey);
+        let mut cfg = config::load();
+        // `STAMP_HOTKEY` overrides the configured chord for this launch only.
+        if let Ok(h) = std::env::var("STAMP_HOTKEY")
+            && !h.trim().is_empty()
+        {
+            cfg.hotkey = h;
+        }
+        let hotkey = cfg.hotkey.clone();
+        let shared = config::shared(cfg);
+        let mut app = App::new(host_spec()).windowless().keep_running();
         let mut ids = Vec::new();
         for (i, display) in displays.iter().enumerate() {
             let size = ((display.size.0 as f64 / display.scale) as f32, (display.size.1 as f64 / display.scale) as f32);
@@ -241,21 +261,107 @@ fn main() {
             let target = display.id.clone().map_or(DisplayTarget::Primary, DisplayTarget::Id);
             let name: &'static str = Box::leak(format!("shot-{i}").into_boxed_str());
             let spec = OverlaySpec { name, ..shot_spec() }.options(overlay_options(target)).on_key(actions::on_key);
-            let overlay = app.overlay(spec, Shot::new(hub.clone(), Default::default(), size));
+            let overlay = app.overlay(spec, Shot::new(hub.clone(), shared.clone(), size));
             hub.lock().unwrap().overlays.push(overlay);
             ids.push(cg);
         }
+
+        let app_handle = app.handle();
+        let slot: Arc<Mutex<Option<ShortcutId>>> = Arc::new(Mutex::new(None));
+        let current: Arc<Mutex<String>> = Arc::new(Mutex::new(hotkey.clone()));
+
+        // The app is not running yet, so a runtime registration starts as NotRunning; retry until
+        // the first host (or overlay) attaches and accepts it.
+        {
+            let handle = app_handle.clone();
+            let slot = slot.clone();
+            let current = current.clone();
+            let initial = hotkey.clone();
+            std::thread::spawn(move || {
+                let shortcut: Shortcut = match initial.parse() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        handle.update(move |s, _| s.settings.set_error(format!("Invalid capture shortcut: {e}")));
+                        return;
+                    }
+                };
+                loop {
+                    match handle.register_shortcut(shortcut.clone(), on_hotkey) {
+                        Ok(id) => {
+                            eprintln!("stamp: shortcut {shortcut} registered");
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(id);
+                            }
+                            if let Ok(mut g) = current.lock() {
+                                *g = shortcut.to_string();
+                            }
+                            break;
+                        }
+                        Err(ShortcutError::NotRunning) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(e) => {
+                            let message = format!("Could not register {}: {e}", shortcut);
+                            eprintln!("stamp: {message}");
+                            handle.update(move |s, _| s.settings.set_error(message));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut settings_state = settings::Settings::new(shared.clone());
+        {
+            let handle = app_handle.clone();
+            let slot = slot.clone();
+            let current = current.clone();
+            settings_state.set_rebind(move |accel| {
+                let new: Shortcut = accel.parse::<Shortcut>().map_err(|e| e.to_string())?;
+                let old = slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(id) = old {
+                    let _ = handle.unregister_shortcut(id);
+                }
+                match handle.register_shortcut(new.clone(), on_hotkey) {
+                    Ok(id) => {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(id);
+                        }
+                        if let Ok(mut g) = current.lock() {
+                            *g = accel.to_string();
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        // Put the previous chord back so the recorder keeps working.
+                        let previous = current.lock().map(|g| g.clone()).unwrap_or_default();
+                        if let Ok(shortcut) = previous.parse::<Shortcut>()
+                            && let Ok(id) = handle.register_shortcut(shortcut, on_hotkey)
+                            && let Ok(mut g) = slot.lock()
+                        {
+                            *g = Some(id);
+                        }
+                        let owner = handle.shortcut_owner(&new).map(|o| format!(" by {o}")).unwrap_or_default();
+                        match e {
+                            ShortcutError::Conflict => Err(format!("{accel} is already used{owner}")),
+                            _ => Err(e.to_string()),
+                        }
+                    }
+                }
+            });
+        }
+
         let busy: Arc<AtomicBool> = Arc::default();
         let (h, i, b) = (hub.clone(), ids.clone(), busy.clone());
         app.handle().update(move |s, _| {
             s.hub = h;
             s.display_ids = i;
             s.busy = b;
+            s.settings = settings_state;
         });
 
         {
             let menu = vec![
                 TrayItem::action("capture", &format!("Capture area  ({hotkey})")),
+                TrayItem::action("settings", "Settings…"),
                 TrayItem::Separator,
                 TrayItem::action("quit", "Quit Stamp"),
             ];
@@ -264,6 +370,7 @@ fn main() {
             let (hub, ids, busy) = (hub.clone(), ids.clone(), busy.clone());
             match Tray::new(spec, move |event| match event {
                 TrayEvent::Menu(id) if id == "capture" => start_capture(hub.clone(), ids.clone(), busy.clone()),
+                TrayEvent::Menu(id) if id == "settings" => handle.open(),
                 TrayEvent::Menu(id) if id == "quit" => handle.quit(),
                 _ => {}
             }) {

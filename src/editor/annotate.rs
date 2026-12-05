@@ -1,19 +1,26 @@
 //! Annotations: rendering them into the exported subtree and drawing them with the current tool.
 
 use rune::{
-    canvas, edit_access, el, text, text_input, Color, Cursor, Cx, Drag, El, Key, KeyEvent, LineCap, Path,
+    canvas, edit_access, el, row, text, text_input, Color, Cursor, Cx, Drag, El, Key, KeyEvent, LineCap, Path,
     Phase as DragPhase, Shape, TextStyle, Tx,
 };
 
-use crate::model::{Annot, Phase, Rect, Shot, TextDraft, Tool};
+use crate::editor::geometry::pick;
+use crate::model::{Annot, Grip, Phase, Rect, Shot, TextDraft, Tool};
 
 /// Key of the subtree that actions capture into the final image.
 pub const EXPORT_KEY: &str = "export";
 
+/// Accent used for the selected annotation's outline and HUD.
+const ACCENT: Color = Color { r: 0.04, g: 0.52, b: 1.0, a: 1.0 };
+const HUD_BG: Color = Color { r: 0.10, g: 0.10, b: 0.12, a: 0.94 };
+const HUD_H: f32 = 28.0;
+const HUD_BTN: f32 = 22.0;
+/// Padding between the annotation bounds and its selection outline.
+const SEL_PAD: f32 = 4.0;
+
 /// Highlighter opacity; the stroke itself is drawn opaque so joints don't darken twice.
 const MARKER_ALPHA: f32 = 0.4;
-/// Text tool size in points.
-const TEXT_SIZE: f32 = 22.0;
 /// Pixelate block size in points, grown for very large regions.
 const PIXEL_BLOCK: f32 = 10.0;
 /// Upper bound on pixelate blocks per annotation.
@@ -30,7 +37,11 @@ pub fn export_layer(s: &Shot) -> El {
         root = root
             .child(el().pixels(image).size(s.size.0, s.size.1).absolute(-sel.x, -sel.y));
     }
-    for annot in s.items.iter().chain(s.draft.iter()) {
+    for annot in s.items.iter().enumerate()
+        .filter(|(i, _)| s.text.as_ref().and_then(|d| d.replaces) != Some(*i))
+        .map(|(_, a)| a)
+        .chain(s.draft.iter())
+    {
         match annot {
             Annot::Text { at, text: body, color, size } => {
                 let at = [at[0] - sel.x, at[1] - sel.y];
@@ -64,7 +75,8 @@ pub fn export_layer(s: &Shot) -> El {
     root
 }
 
-/// Hit layer over the selection that draws with the current tool (absent for `Tool::Move`).
+/// Hit layer over the selection: draws with the current tool, and with `Tool::Move` picks,
+/// moves and re-edits annotations (plus the selected annotation's outline and HUD).
 pub fn draw_layer(s: &Shot, cx: &mut Cx<Shot>) -> El {
     let _ = cx;
     if s.phase != Phase::Editing {
@@ -75,25 +87,35 @@ pub fn draw_layer(s: &Shot, cx: &mut Cx<Shot>) -> El {
         return el();
     }
     let mut layer = el().key("annotate-layer").absolute(sel.x, sel.y).size(sel.w, sel.h).clip_soft(0.0);
-    if s.tool != Tool::Move {
-        let cursor = if s.tool == Tool::Text { Cursor::Text } else { Cursor::Crosshair };
-        layer = layer.child(
-            el().key("annotate-hit").size(sel.w, sel.h).hit().cursor(cursor).on_drag(on_drag),
-        );
-    }
+    let cursor = match s.tool {
+        Tool::Text => Cursor::Text,
+        Tool::Move => Cursor::Default,
+        _ => Cursor::Crosshair,
+    };
+    layer = layer.child(
+        el().key("annotate-hit").size(sel.w, sel.h).hit().cursor(cursor).on_drag(on_drag)
+            .on_double_press(|s: &mut Shot| {
+                if let Some(i) = s.selected
+                    && s.items.get(i).is_some_and(Annot::is_text)
+                {
+                    begin_edit(s, i);
+                }
+            }),
+    );
     if s.text.is_some() {
+        let (size, color) = draft_style(s);
         let draft = s.text.as_ref().expect("checked above");
         let at = [draft.at[0] - sel.x, draft.at[1] - sel.y];
         let width = (sel.w - at[0]).max(120.0);
         layer = layer.child(
-            text_input(&draft.edit, TextStyle::new(TEXT_SIZE, 400.0))
+            text_input(&draft.edit, TextStyle::new(size, 400.0))
                 .key("text-draft")
                 .label("Text annotation")
                 .absolute(at[0], at[1])
                 .min_w(120.0)
                 .max_w(width)
-                .color(s.color)
-                .caret_color(s.color)
+                .color(color)
+                .caret_color(color)
                 .border(1.0, Color::WHITE.alpha(0.55))
                 .border_dash(3.0, 3.0)
                 .on_key_preview(|s: &mut Shot, ev: &KeyEvent, _: &mut Tx| {
@@ -108,7 +130,100 @@ pub fn draw_layer(s: &Shot, cx: &mut Cx<Shot>) -> El {
                 .on_edit(edit_access(|s: &mut Shot| &mut s.text.as_mut().expect("text draft").edit)),
         );
     }
+    if let Some(chrome) = selected_chrome(s, sel) {
+        layer = layer.child(chrome);
+    }
     layer
+}
+
+/// Size and colour of the text being typed: the re-edited item's own, else the tool's.
+fn draft_style(s: &Shot) -> (f32, Color) {
+    match s.text.as_ref().and_then(|d| d.replaces).and_then(|i| s.items.get(i)) {
+        Some(Annot::Text { size, color, .. }) => (*size, *color),
+        _ => (s.text_size, s.color),
+    }
+}
+
+/// Start re-editing `items[i]`, caret at the end. The item stays in `items` (and out of the
+/// export) until the draft commits.
+pub fn begin_edit(s: &mut Shot, i: usize) {
+    if s.text.is_some() {
+        commit_text(s);
+    }
+    let Some(Annot::Text { at, text, .. }) = s.items.get(i) else { return };
+    s.text = Some(TextDraft {
+        at: *at,
+        edit: rune::TextEdit::new(text.as_str()),
+        replaces: Some(i),
+    });
+    s.selected = Some(i);
+    s.moving = None;
+    s.grip = None;
+    s.draft = None;
+}
+
+/// Dashed outline and floating HUD (Edit/Delete) around the selected annotation.
+fn selected_chrome(s: &Shot, sel: Rect) -> Option<El> {
+    let i = s.selected.filter(|&i| i < s.items.len())?;
+    let b = s.items[i].bounds();
+    let (bx, by) = (b.x - sel.x, b.y - sel.y);
+    let outline = el()
+        .key("ann/outline")
+        .absolute(bx - SEL_PAD, by - SEL_PAD)
+        .size(b.w + 2.0 * SEL_PAD, b.h + 2.0 * SEL_PAD)
+        .border(1.5, ACCENT)
+        .border_dash(4.0, 3.0);
+
+    let buttons = 1 + usize::from(s.items[i].is_text());
+    let hud_w = 6.0 + buttons as f32 * HUD_BTN + (buttons - 1) as f32 * 2.0;
+    let x = (bx + b.w * 0.5 - hud_w * 0.5).clamp(0.0, (sel.w - hud_w).max(0.0));
+    let above = by - SEL_PAD - HUD_H - 4.0;
+    let y = if above >= 0.0 { above } else { by + b.h + SEL_PAD + 4.0 };
+    let y = y.clamp(0.0, (sel.h - HUD_H).max(0.0));
+
+    let mut hud = row().key("ann/hud").absolute(x, y).size(hud_w, HUD_H)
+        .padding(3.0).gap(2.0).center_y()
+        .radius(6.0).fill(HUD_BG).border(1.0, Color::WHITE.alpha(0.12))
+        .shadow(4.0, 10.0, Color::BLACK.alpha(0.35))
+        .hit().on_press(|_: &mut Shot| {});
+    if s.items[i].is_text() {
+        let i = i;
+        hud = hud.child(
+            icon_button("ann/edit", "Edit text", "Edit text", pencil_shape())
+                .on_press_tx(move |s: &mut Shot, tx| {
+                    begin_edit(s, i);
+                    tx.focus_when_shown("text-draft", false);
+                }),
+        );
+    }
+    hud = hud.child(
+        icon_button("ann/delete", "Delete annotation", "Delete", trash_shape())
+            .on_press(|s: &mut Shot| s.delete_selected()),
+    );
+    Some(el().key("ann/chrome").absolute(0.0, 0.0).size(sel.w, sel.h).child(outline).child(hud))
+}
+
+fn icon_button(key: &'static str, label: &'static str, help: &'static str, shape: Shape) -> El {
+    el().key(key).size(HUD_BTN, HUD_BTN).radius(5.0).center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(Color::WHITE.alpha(0.14)).press_fill(Color::WHITE.alpha(0.22))
+        .cursor(Cursor::Pointer).role("button").label(label).help(help)
+        .hit()
+        .child(canvas(shape).size(14.0, 14.0))
+}
+
+fn pencil_shape() -> Shape {
+    Shape::new()
+        .stroke_svg("M3.2 14.8 L4.1 11.2 L11.9 3.4 A1.9 1.9 0 0 1 14.6 6.1 L6.8 13.9 Z", 1.5, LineCap::Round, Color::WHITE)
+        .stroke_svg("M10.6 4.7 L13.3 7.4", 1.5, LineCap::Round, Color::WHITE)
+}
+
+fn trash_shape() -> Shape {
+    Shape::new()
+        .stroke_svg("M4 5 H14", 1.5, LineCap::Round, Color::WHITE)
+        .stroke_svg("M7 5 V3.5 H11 V5", 1.5, LineCap::Round, Color::WHITE)
+        .stroke_svg("M5.5 5 L6.2 15 H11.8 L12.5 5", 1.5, LineCap::Round, Color::WHITE)
+        .stroke_svg("M7.8 7.5 V12.5 M10.2 7.5 V12.5", 1.3, LineCap::Round, Color::WHITE)
 }
 
 /// Commit the annotation being typed: replace `replaces` when set, otherwise append. Empty text
@@ -124,13 +239,13 @@ pub fn commit_text(s: &mut Shot) {
             } else {
                 let (color, size) = match &s.items[i] {
                     Annot::Text { color, size, .. } => (*color, *size),
-                    _ => (s.color, TEXT_SIZE),
+                    _ => (s.color, s.text_size),
                 };
                 s.items[i] = Annot::Text { at: draft.at, text: body.to_owned(), color, size };
             }
             s.redo.clear();
         }
-        _ if !empty => s.push(Annot::Text { at: draft.at, text: body.to_owned(), color: s.color, size: TEXT_SIZE }),
+        _ if !empty => s.push(Annot::Text { at: draft.at, text: body.to_owned(), color: s.color, size: s.text_size }),
         _ => {}
     }
 }
@@ -144,16 +259,64 @@ fn on_drag(s: &mut Shot, d: &mut Drag, tx: &mut Tx) {
             if s.text.is_some() {
                 commit_text(s);
             }
-            if s.tool == Tool::Text {
-                s.text = Some(TextDraft { at: p, edit: rune::TextEdit::new(""), replaces: None });
-                s.draft = None;
-                tx.focus_when_shown("text-draft", false);
-            } else {
-                s.draft = new_draft(s.tool, p, s.color, s.width);
+            match s.tool {
+                Tool::Move => match pick(&s.items, p) {
+                    Some(i) => {
+                        s.selected = Some(i);
+                        s.moving = Some((i, p, s.items[i].clone()));
+                        s.draft = None;
+                    }
+                    None => {
+                        s.selected = None;
+                        s.moving = None;
+                        s.grip = Some((Grip::Move, sel));
+                    }
+                },
+                Tool::Text => match pick(&s.items, p) {
+                    Some(i) if s.items[i].is_text() => {
+                        begin_edit(s, i);
+                        tx.focus_when_shown("text-draft", false);
+                    }
+                    _ => {
+                        s.selected = None;
+                        s.moving = None;
+                        s.text = Some(TextDraft { at: p, edit: rune::TextEdit::new(""), replaces: None });
+                        s.draft = None;
+                        tx.focus_when_shown("text-draft", false);
+                    }
+                },
+                _ => {
+                    s.selected = None;
+                    s.moving = None;
+                    s.draft = new_draft(s.tool, p, s.color, s.width);
+                }
             }
         }
-        DragPhase::Move => update_draft(&mut s.draft, start, p, tx.mods().shift),
+        DragPhase::Move => {
+            if let Some((i, start, original)) = &s.moving {
+                if let Some(item) = s.items.get_mut(*i) {
+                    *item = original.clone();
+                    item.translate(p[0] - start[0], p[1] - start[1]);
+                    tx.instant();
+                }
+            } else if let Some((Grip::Move, start)) = s.grip {
+                s.selection = Some(Rect { x: start.x + d.dx, y: start.y + d.dy, ..start }.clamped(s.size));
+            } else {
+                update_draft(&mut s.draft, start, p, tx.mods().shift);
+            }
+        }
         DragPhase::Up => {
+            if let Some((i, _, original)) = s.moving.take() {
+                if d.cancelled()
+                    && let Some(item) = s.items.get_mut(i)
+                {
+                    *item = original;
+                }
+                return;
+            }
+            if s.grip.take().is_some() {
+                return;
+            }
             if d.cancelled() {
                 s.draft = None;
                 return;
@@ -359,4 +522,93 @@ fn pixelate_shape(s: &Shot, rect: Rect, sel: Rect) -> Shape {
             shape
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rune::{Cx, Env, Runtime};
+
+    use super::*;
+    use crate::model::PALETTE;
+
+    fn view(s: &Shot, cx: &mut Cx<Shot>) -> El { draw_layer(s, cx) }
+
+    fn shot(tool: Tool) -> Shot {
+        let mut s = Shot::new(Arc::default(), Default::default(), (800.0, 600.0));
+        s.phase = Phase::Editing;
+        s.tool = tool;
+        s.selection = Some(Rect::new(100.0, 100.0, 300.0, 200.0));
+        s.items = vec![Annot::Text { at: [150.0, 150.0], text: "Hi".into(), color: PALETTE[0], size: 22.0 }];
+        s
+    }
+
+    fn runtime(s: Shot) -> Runtime<Shot> {
+        let mut rt = Runtime::new(s, view, (800.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn move_tool_selects_and_drags_an_item() {
+        let mut rt = runtime(shot(Tool::Move));
+        rt.pointer_down(160.0, 160.0);
+        rt.pointer_move(200.0, 190.0);
+        rt.pointer_up(200.0, 190.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected, Some(0));
+        match &rt.state.items[0] {
+            Annot::Text { at, .. } => {
+                assert!((at[0] - 190.0).abs() < 0.01 && (at[1] - 180.0).abs() < 0.01, "at {at:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_button_removes_the_selected_item() {
+        let mut rt = runtime(shot(Tool::Move));
+        rt.pointer_down(160.0, 160.0);
+        rt.pointer_up(160.0, 160.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected, Some(0));
+        let (x, y) = rt.find("ann/delete").expect("delete button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.items.is_empty());
+        assert_eq!(rt.state.selected, None);
+    }
+
+    #[test]
+    fn text_tool_click_re_edits_and_commit_replaces_in_place() {
+        let mut s = shot(Tool::Text);
+        if let Annot::Text { color, size, .. } = &mut s.items[0] {
+            *color = PALETTE[4];
+            *size = 32.0;
+        }
+        let mut rt = runtime(s);
+
+        rt.pointer_down(160.0, 160.0);
+        rt.pointer_up(160.0, 160.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected, Some(0));
+        let draft = rt.state.text.as_ref().expect("re-edit draft");
+        assert_eq!(draft.replaces, Some(0));
+        assert_eq!(draft.edit.text, "Hi");
+        assert_eq!(draft.edit.range().1, "Hi".len(), "caret at end");
+
+        rt.state.text.as_mut().expect("draft").edit.replace_text("Changed");
+        commit_text(&mut rt.state);
+        match &rt.state.items[0] {
+            Annot::Text { text, color, size, .. } => {
+                assert_eq!(text, "Changed");
+                assert_eq!(*color, PALETTE[4]);
+                assert_eq!(*size, 32.0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(rt.state.text.is_none());
+    }
 }
