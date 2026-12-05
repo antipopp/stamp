@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use rune::{Color, OverlayHandle, Pixels, TextEdit};
 
+use crate::config::SharedConfig;
+
 /// Axis-aligned rectangle `[x, y, w, h]` with non-negative size.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -54,7 +56,7 @@ impl Tool {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Move => "Move selection (V)",
+            Tool::Move => "Select & move (V)",
             Tool::Pen => "Pen (P)",
             Tool::Line => "Line (L)",
             Tool::Arrow => "Arrow (A)",
@@ -94,6 +96,9 @@ pub const PALETTE: [Color; 8] = [
 
 /// Stroke widths offered in the toolbar, in points.
 pub const WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
+
+/// Text sizes offered in the toolbar, in points. Index 1 is the default.
+pub const TEXT_SIZES: [f32; 4] = [16.0, 22.0, 32.0, 48.0];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Annot {
@@ -175,8 +180,17 @@ pub struct Shot {
     /// Annotation being drawn by the current drag.
     pub draft: Option<Annot>,
     pub text: Option<TextDraft>,
-    /// "Ask OpenCode" prompt popover, open when `Some`.
+    /// Prompt popover of the macro at `ask_macro`, open when `Some`.
     pub ask: Option<TextEdit>,
+    /// Index into `config.macros` of the macro the prompt popover runs.
+    pub ask_macro: usize,
+    /// Index into `items` of the annotation picked with the Move tool (or just re-edited).
+    pub selected: Option<usize>,
+    /// Active drag of the selected annotation: its index, pointer start and original shape.
+    pub moving: Option<(usize, [f32; 2], Annot)>,
+    /// Font size for new text annotations (points).
+    pub text_size: f32,
+    pub config: SharedConfig,
     /// Short status message ("Copied", "Saved to …", errors) and its expiry in seconds.
     pub toast: Option<String>,
     /// Bumped on every capture so stale async results can be ignored.
@@ -185,7 +199,7 @@ pub struct Shot {
 }
 
 impl Shot {
-    pub fn new(hub: SharedHub, size: (f32, f32)) -> Shot {
+    pub fn new(hub: SharedHub, config: SharedConfig, size: (f32, f32)) -> Shot {
         Shot {
             phase: Phase::Hidden,
             size,
@@ -202,6 +216,11 @@ impl Shot {
             draft: None,
             text: None,
             ask: None,
+            ask_macro: 0,
+            selected: None,
+            moving: None,
+            text_size: TEXT_SIZES[1],
+            config,
             toast: None,
             generation: 0,
             hub,
@@ -220,6 +239,8 @@ impl Shot {
         self.draft = None;
         self.text = None;
         self.ask = None;
+        self.selected = None;
+        self.moving = None;
         self.toast = None;
         self.generation += 1;
     }
@@ -235,6 +256,8 @@ impl Shot {
         self.draft = None;
         self.text = None;
         self.ask = None;
+        self.selected = None;
+        self.moving = None;
         self.toast = None;
     }
 
@@ -243,10 +266,19 @@ impl Shot {
         self.redo.clear();
     }
     pub fn undo(&mut self) {
+        self.selected = None;
         if let Some(a) = self.items.pop() { self.redo.push(a); }
     }
     pub fn redo(&mut self) {
+        self.selected = None;
         if let Some(a) = self.redo.pop() { self.items.push(a); }
+    }
+    /// Remove the selected annotation.
+    pub fn delete_selected(&mut self) {
+        if let Some(i) = self.selected.take().filter(|&i| i < self.items.len()) {
+            self.items.remove(i);
+            self.redo.clear();
+        }
     }
 
     /// Points-to-pixels factor of the frozen screenshot.

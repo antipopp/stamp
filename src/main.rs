@@ -9,6 +9,7 @@
 
 mod actions;
 mod capture;
+mod config;
 mod editor;
 mod model;
 
@@ -202,7 +203,7 @@ fn preview_spec() -> AppSpec<Shot> {
         size: PREVIEW_SIZE,
         min_size: None,
         init: || {
-            let mut s = Shot::new(Arc::default(), PREVIEW_SIZE);
+            let mut s = Shot::new(Arc::default(), Default::default(), PREVIEW_SIZE);
             demo(&mut s);
             s
         },
@@ -240,7 +241,7 @@ fn main() {
             let target = display.id.clone().map_or(DisplayTarget::Primary, DisplayTarget::Id);
             let name: &'static str = Box::leak(format!("shot-{i}").into_boxed_str());
             let spec = OverlaySpec { name, ..shot_spec() }.options(overlay_options(target)).on_key(actions::on_key);
-            let overlay = app.overlay(spec, Shot::new(hub.clone(), size));
+            let overlay = app.overlay(spec, Shot::new(hub.clone(), Default::default(), size));
             hub.lock().unwrap().overlays.push(overlay);
             ids.push(cg);
         }

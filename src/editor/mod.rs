@@ -11,6 +11,7 @@
 //! 7. the toast.
 
 pub mod annotate;
+pub mod geometry;
 pub mod selection;
 pub mod toolbar;
 

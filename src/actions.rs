@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn tool_letters_select_tools_but_not_with_cmd() {
-        let mut s = Shot::new(Default::default(), (100.0, 100.0));
+        let mut s = Shot::new(Default::default(), Default::default(), (100.0, 100.0));
         s.phase = Phase::Editing;
         let mut tx = Tx::default();
         let key = |key, mods| KeyEvent { key, mods };
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn escape_commits_text_then_closes_editing() {
-        let mut s = Shot::new(Default::default(), (100.0, 100.0));
+        let mut s = Shot::new(Default::default(), Default::default(), (100.0, 100.0));
         s.phase = Phase::Editing;
         s.text = Some(crate::model::TextDraft { at: [0.0, 0.0], edit: TextEdit::new("hi"), replaces: None });
         let mut tx = Tx::default();

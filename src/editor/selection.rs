@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn drag_creates_a_selection_and_enters_editing() {
-        let mut s = Shot::new(Arc::default(), (800.0, 600.0));
+        let mut s = Shot::new(Arc::default(), Default::default(), (800.0, 600.0));
         s.phase = Phase::Selecting;
         let mut rt = runtime(s);
         rt.pointer_down(100.0, 100.0);
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn dragging_the_se_grip_resizes_and_flipping_past_the_opposite_edge_normalises() {
-        let mut s = Shot::new(Arc::default(), (800.0, 600.0));
+        let mut s = Shot::new(Arc::default(), Default::default(), (800.0, 600.0));
         s.phase = Phase::Editing;
         s.selection = Some(Rect::new(100.0, 100.0, 200.0, 150.0));
         let mut rt = runtime(s);
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn move_tool_drags_the_selection_inside_a_press() {
-        let mut s = Shot::new(Arc::default(), (800.0, 600.0));
+        let mut s = Shot::new(Arc::default(), Default::default(), (800.0, 600.0));
         s.phase = Phase::Editing;
         s.tool = Tool::Move;
         s.selection = Some(Rect::new(100.0, 100.0, 200.0, 150.0));

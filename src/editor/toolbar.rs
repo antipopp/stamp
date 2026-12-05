@@ -341,7 +341,7 @@ mod tests {
     fn view(s: &Shot, cx: &mut Cx<Shot>) -> El { toolbars(s, cx) }
 
     fn shot() -> Shot {
-        let mut s = Shot::new(Arc::default(), (800.0, 600.0));
+        let mut s = Shot::new(Arc::default(), Default::default(), (800.0, 600.0));
         s.phase = Phase::Editing;
         s.selection = Some(Rect::new(100.0, 100.0, 300.0, 200.0));
         s
