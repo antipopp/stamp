@@ -137,13 +137,16 @@ pub fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // Tool letters, but never while a text field takes the keystroke or with Cmd held.
+    // Tool digits (1–9, toolbar order) and letters, but never while a text field takes the
+    // keystroke or with Cmd held.
     if !tx.text_focused() && !event.mods.cmd && !event.mods.ctrl && !event.mods.alt {
         if let Key::Text(text) = &event.key {
             let mut chars = text.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 let c = c.to_ascii_lowercase();
-                if let Some(tool) = Tool::ALL.iter().copied().find(|t| t.shortcut() == c) {
+                let by_digit = c.to_digit(10).filter(|&d| d >= 1).and_then(|d| Tool::ALL.get(d as usize - 1).copied());
+                if let Some(tool) = by_digit.or_else(|| Tool::ALL.iter().copied().find(|t| t.shortcut() == c)) {
+                    crate::editor::annotate::commit_text(s);
                     s.tool = tool;
                     return true;
                 }
@@ -380,6 +383,22 @@ mod tests {
         assert_eq!(s.tool, Tool::Rect);
         assert!(!on_key(&mut s, &key(Key::Command('r'), Mods { cmd: true, ..Mods::default() }), &mut tx));
         assert_eq!(s.tool, Tool::Rect);
+    }
+
+    #[test]
+    fn digits_pick_tools_in_toolbar_order_unless_typing() {
+        let mut s = Shot::new(Default::default(), Default::default(), (100.0, 100.0));
+        s.phase = Phase::Editing;
+        let mut tx = Tx::default();
+        let key = |c: &str| KeyEvent { key: Key::Text(c.into()), mods: Mods::default() };
+        assert!(on_key(&mut s, &key("1"), &mut tx));
+        assert_eq!(s.tool, Tool::Move);
+        assert!(on_key(&mut s, &key("4"), &mut tx));
+        assert_eq!(s.tool, Tool::Arrow);
+        assert!(on_key(&mut s, &key("9"), &mut tx));
+        assert_eq!(s.tool, Tool::Pixelate);
+        assert!(!on_key(&mut s, &key("0"), &mut tx));
+        assert_eq!(s.tool, Tool::Pixelate);
     }
 
     #[test]

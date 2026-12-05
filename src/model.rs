@@ -56,15 +56,15 @@ impl Tool {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Move => "Select & move (V)",
-            Tool::Pen => "Pen (P)",
-            Tool::Line => "Line (L)",
-            Tool::Arrow => "Arrow (A)",
-            Tool::Rect => "Rectangle (R)",
-            Tool::Ellipse => "Ellipse (E)",
-            Tool::Marker => "Marker (M)",
-            Tool::Text => "Text (T)",
-            Tool::Pixelate => "Pixelate (X)",
+            Tool::Move => "Select & move (1 · V)",
+            Tool::Pen => "Pen (2 · P)",
+            Tool::Line => "Line (3 · L)",
+            Tool::Arrow => "Arrow (4 · A)",
+            Tool::Rect => "Rectangle (5 · R)",
+            Tool::Ellipse => "Ellipse (6 · E)",
+            Tool::Marker => "Marker (7 · M)",
+            Tool::Text => "Text (8 · T)",
+            Tool::Pixelate => "Pixelate (9 · X)",
         }
     }
     pub fn shortcut(self) -> char {
@@ -82,16 +82,17 @@ impl Tool {
     }
 }
 
-/// Palette offered in the toolbar. Index 0 is the default.
+/// Palette offered in the toolbar. Index 0 is the default. Rune colours are linear sRGB, so
+/// these are the linear values of the sRGB hex codes in the comments (what the export shows).
 pub const PALETTE: [Color; 8] = [
-    Color { r: 0.94, g: 0.20, b: 0.22, a: 1.0 }, // red
-    Color { r: 1.00, g: 0.58, b: 0.00, a: 1.0 }, // orange
-    Color { r: 1.00, g: 0.84, b: 0.04, a: 1.0 }, // yellow
-    Color { r: 0.20, g: 0.78, b: 0.35, a: 1.0 }, // green
-    Color { r: 0.04, g: 0.52, b: 1.00, a: 1.0 }, // blue
-    Color { r: 0.69, g: 0.32, b: 0.87, a: 1.0 }, // purple
-    Color { r: 1.00, g: 1.00, b: 1.00, a: 1.0 }, // white
-    Color { r: 0.08, g: 0.08, b: 0.09, a: 1.0 }, // black
+    Color { r: 0.8689, g: 0.0331, b: 0.0397, a: 1.0 }, // red #F03338
+    Color { r: 1.0, g: 0.2957, b: 0.0, a: 1.0 },       // orange #FF9400
+    Color { r: 1.0, g: 0.6739, b: 0.0031, a: 1.0 },    // yellow #FFD60A
+    Color { r: 0.0331, g: 0.5705, b: 0.1005, a: 1.0 }, // green #33C759
+    Color { r: 0.0031, g: 0.233, b: 1.0, a: 1.0 },     // blue #0A85FF
+    Color { r: 0.4339, g: 0.0835, b: 0.7293, a: 1.0 }, // purple #B052DE
+    Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },          // white #FFFFFF
+    Color { r: 0.0072, g: 0.0072, b: 0.0085, a: 1.0 }, // black #141417
 ];
 
 /// Stroke widths offered in the toolbar, in points.

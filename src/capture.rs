@@ -225,10 +225,33 @@ mod imp {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().map_err(|e| format!("png {}: {e}", path.display()))?;
+        let icc = reader.info().icc_profile.as_ref().map(|p| p.to_vec());
         let mut buf = vec![0; reader.output_buffer_size()];
         let frame = reader.next_frame(&mut buf).map_err(|e| format!("png {}: {e}", path.display()))?;
-        let rgba = to_rgba(&buf[..frame.buffer_size()], frame.width, frame.height, frame.color_type)?;
+        let mut rgba = to_rgba(&buf[..frame.buffer_size()], frame.width, frame.height, frame.color_type)?;
+        if let Some(icc) = icc {
+            to_srgb(&icc, &mut rgba);
+        }
         Ok(Captured { width: frame.width, height: frame.height, rgba })
+    }
+
+    /// screencapture tags each PNG with its display's ICC profile. Rune draws pixels as sRGB and
+    /// the exported PNG is untagged (read as sRGB), so convert once here; otherwise the frozen
+    /// screen and the export drift from what the display showed.
+    fn to_srgb(icc: &[u8], rgba: &mut [u8]) {
+        use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
+        let Ok(profile) = ColorProfile::new_from_slice(icc) else { return };
+        if profile.color_space != DataColorSpace::Rgb {
+            return;
+        }
+        let options = TransformOptions { rendering_intent: RenderingIntent::RelativeColorimetric, ..TransformOptions::default() };
+        let Ok(transform) = profile.create_transform_8bit(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgba, options) else {
+            return;
+        };
+        let mut out = vec![0u8; rgba.len()];
+        if transform.transform(rgba, &mut out).is_ok() {
+            rgba.copy_from_slice(&out);
+        }
     }
 
     /// Straight-alpha RGBA8 from the 8-bit formats the decoder can output after EXPAND.
