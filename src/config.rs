@@ -132,6 +132,16 @@ mod tests {
     }
 
     #[test]
+    fn readme_agent_install_config_parses_as_the_defaults() {
+        // The README's agent prompt spells out this file; keep it in sync with the presets.
+        let readme = include_str!("../README.md");
+        let start = readme.find("   {\n     \"hotkey\"").unwrap();
+        let end = start + readme[start..].find("\n   }\n").unwrap() + 5;
+        let parsed: Config = serde_json::from_str(&readme[start..end]).unwrap();
+        assert_eq!(parsed, Config::default());
+    }
+
+    #[test]
     fn old_configs_gain_disabled_presets_once() {
         let mut old: Config = serde_json::from_str(r#"{"hotkey":"cmd+shift+4","macros":[{"name":"Ask OpenCode","command":"x","terminal":true}]}"#).unwrap();
         assert_eq!(old.presets, 0);
